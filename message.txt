@@ -1,0 +1,352 @@
+import os
+import discord
+import asyncio
+import aiohttp
+from discord.ext import commands
+from web3 import Web3
+from bit import Key
+
+# --- SECRETS LOADING ---
+def get_secret(key_name):
+    value = os.environ.get(key_name)
+    return value.strip() if value else None
+
+TOKEN = get_secret("DISCORD_BOT_TOKEN")
+
+PRIVATE_KEYS = {
+    "Bitcoin": get_secret("BTC_PRIVATE_KEY"),
+    "Ethereum": get_secret("ETH_PRIVATE_KEY"),
+    "Litecoin": get_secret("LTC_PRIVATE_KEY")
+}
+
+# --- CONFIGURATION ---
+WALLETS = {
+    "BTC": "bc1q40473v4szn9t2r5lsucgkyvwtrqcta2hl0xtpq",
+    "LTC": "LiR56wNr8S6Za7MGfnwvWowZybTVPNTffQ",
+    "ETH": "0x199fDA6CCb77DC62DCE756CA6EB91CcBf19c3826",
+    "SOL": "your_solana_address" 
+}
+
+# Replace with your actual log channel ID
+LOG_CHANNEL_ID = 123456789012345678 
+
+ETHERSCAN_API_KEY = "YOUR_ETHERSCAN_API_KEY"
+ETH_PROVIDER_URL = 'https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY'
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+bot = commands.Bot(command_prefix='!', intents=intents, help_command=None)
+
+# --- 1. CRYPTO API MANAGER ---
+class CryptoManager:
+    @staticmethod
+    async def get_price(currency):
+        async with aiohttp.ClientSession() as session:
+            coin_map = {"BTC": "bitcoin", "ETH": "ethereum", "LTC": "litecoin", "SOL": "solana"}
+            coin_id = coin_map.get(currency)
+            if not coin_id: return 0
+            url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies=usd"
+            try:
+                async with session.get(url) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        return data[coin_id]['usd']
+                    return 0
+            except:
+                return 0
+
+    @staticmethod
+    async def get_total_received(currency, address):
+        async with aiohttp.ClientSession() as session:
+            try:
+                if currency == "BTC":
+                    url = f"https://mempool.space/api/address/{address}"
+                    async with session.get(url) as r:
+                        data = await r.json()
+                        stats = data.get("chain_stats", {})
+                        mempool = data.get("mempool_stats", {})
+                        return (stats.get("funded_txo_sum", 0) + mempool.get("funded_txo_sum", 0)) / 10**8
+                elif currency == "LTC":
+                    url = f"https://api.blockcypher.com/v1/ltc/main/addrs/{address}/balance"
+                    async with session.get(url) as r:
+                        data = await r.json()
+                        return data.get("total_received", 0) / 10**8
+                elif currency == "ETH":
+                    url = f"https://api.etherscan.io/api?module=account&action=balance&address={address}&tag=latest&apikey={ETHERSCAN_API_KEY}"
+                    async with session.get(url) as r:
+                        data = await r.json()
+                        return int(data.get("result", 0)) / 10**18
+            except Exception as e:
+                return None
+        return 0
+
+def calculate_fee(amount):
+    if amount >= 250: return 1.50
+    elif amount >= 50: return 0.50
+    return 0.0
+
+# --- 2. VIEWS & LOGIC ---
+
+class ConfirmPriceView(discord.ui.View):
+    def __init__(self, buyer, seller, price):
+        super().__init__(timeout=None)
+        self.buyer, self.seller, self.price = buyer, seller, price
+        self.buyer_acc = False
+        self.seller_acc = False
+
+    @discord.ui.button(label="Correct", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id == self.buyer.id:
+            self.buyer_acc = True
+        elif interaction.user.id == self.seller.id:
+            self.seller_acc = True
+        else:
+            return await interaction.response.send_message("You are not part of this trade!", ephemeral=True)
+
+        if self.buyer_acc and self.seller_acc:
+            await interaction.response.edit_message(
+                content="🎉 **Both parties agreed.** Select your payment currency:", 
+                embed=None, 
+                view=discord.ui.View().add_item(CurrencySelect(self.buyer, self.seller, self.price))
+            )
+        else:
+            b_status = "✅" if self.buyer_acc else "⏳"
+            s_status = "✅" if self.seller_acc else "⏳"
+            updated_embed = discord.Embed(
+                title="🤝 Confirm Trade Details", 
+                description=f"🔹 **Amount:** `${self.price:,.2f}`\n\n**Buyer:** {b_status}\n**Seller:** {s_status}", 
+                color=0x2b2d31
+            )
+            await interaction.response.edit_message(embed=updated_embed, view=self)
+
+    @discord.ui.button(label="Cancel Trade", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id not in [self.buyer.id, self.seller.id]:
+            return await interaction.response.send_message("Only the buyer or seller can cancel.", ephemeral=True)
+
+        await interaction.response.send_message("🛑 **Trade Cancelled.** Closing channel in 5 seconds...")
+        await asyncio.sleep(5)
+        await interaction.channel.delete()
+
+# --- 3. MODALS & CONTROLS ---
+
+class PayoutAddressModal(discord.ui.Modal, title='Set Payout Address'):
+    address_input = discord.ui.TextInput(label='Your Wallet Address', placeholder='Enter your payout address here')
+    def __init__(self, parent_view):
+        super().__init__()
+        self.parent_view = parent_view
+    async def on_submit(self, interaction: discord.Interaction):
+        self.parent_view.payout_address = self.address_input.value
+        await interaction.response.send_message(f"✅ Payout address set to: `{self.address_input.value}`", ephemeral=True)
+
+class PriceModal(discord.ui.Modal, title='Set Trade Amount'):
+    price_input = discord.ui.TextInput(label='USD Amount', placeholder='e.g. 150.00')
+    def __init__(self, buyer, seller):
+        super().__init__()
+        self.buyer, self.seller = buyer, seller
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            price = float(self.price_input.value)
+            embed = discord.Embed(
+                title="🤝 Confirm Trade Details", 
+                description=f"🔹 **Amount:** `${price:,.2f}`\n\n**Buyer:** ⏳\n**Seller:** ⏳", 
+                color=0x2b2d31
+            )
+            await interaction.response.edit_message(content=f"{self.buyer.mention} {self.seller.mention}", embed=embed, view=ConfirmPriceView(self.buyer, self.seller, price))
+        except: await interaction.response.send_message("Invalid amount.", ephemeral=True)
+
+class TicketControls(discord.ui.View):
+    def __init__(self, buyer, seller, start_balance, currency, crypto_amount):
+        super().__init__(timeout=None)
+        self.buyer, self.seller = buyer, seller
+        self.start_balance, self.currency = start_balance, currency
+        self.crypto_amount = crypto_amount
+        self.payout_address = None
+        self.verified = False
+
+    @discord.ui.button(label="📋 Copy Details", style=discord.ButtonStyle.secondary)
+    async def copy_details(self, interaction: discord.Interaction, button: discord.ui.Button):
+        details = f"**Address:** `{WALLETS[self.currency]}`\n**Amount:** `{self.crypto_amount:.8f}`"
+        await interaction.response.send_message(details, ephemeral=True)
+
+    @discord.ui.button(label="🏦 Set Payout Address", style=discord.ButtonStyle.secondary)
+    async def set_payout(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.seller.id:
+            return await interaction.response.send_message("Only the seller can set their payout address.", ephemeral=True)
+        await interaction.response.send_modal(PayoutAddressModal(self))
+
+    @discord.ui.button(label="💰 Auto-Verify", style=discord.ButtonStyle.primary)
+    async def verify(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        current = await CryptoManager.get_total_received(self.currency, WALLETS[self.currency])
+        if current is not None and current > self.start_balance:
+            self.verified = True
+            embed = discord.Embed(title="✅ Payment Verified", description="Funds detected! **Buyer** or **Staff** can now release funds.", color=discord.Color.green())
+            await interaction.channel.send(embed=embed)
+            await interaction.edit_original_response(content="Verification successful!")
+        else:
+            await interaction.followup.send("❌ No new payment found yet.", ephemeral=True)
+
+    @discord.ui.button(label="💸 Release Funds", style=discord.ButtonStyle.success)
+    async def release(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not (interaction.user.guild_permissions.administrator or interaction.user.id == self.buyer.id):
+            return await interaction.response.send_message("Only Buyer or Staff can release.", ephemeral=True)
+        if not self.verified:
+            return await interaction.response.send_message("Payment must be verified first!", ephemeral=True)
+        if not self.payout_address:
+            return await interaction.response.send_message("Seller hasn't set a payout address!", ephemeral=True)
+
+        await self.execute_payout(interaction)
+
+    async def execute_payout(self, interaction):
+        if not interaction.response.is_done():
+            await interaction.response.send_message("🔄 Processing Auto-Payout...")
+        try:
+            tx_hash = "Automation Error"
+            if self.currency == "BTC":
+                key = Key(PRIVATE_KEYS["Bitcoin"])
+                tx_hash = key.send([], leftover=self.payout_address)
+            elif self.currency == "ETH":
+                w3 = Web3(Web3.HTTPProvider(ETH_PROVIDER_URL))
+                pk = PRIVATE_KEYS["Ethereum"]
+                acc = w3.eth.account.from_key(pk)
+                tx = {
+                    'nonce': w3.eth.get_transaction_count(acc.address),
+                    'to': self.payout_address,
+                    'value': w3.to_wei(self.crypto_amount, 'ether'),
+                    'gas': 21000,
+                    'gasPrice': w3.eth.gas_price,
+                    'chainId': 1
+                }
+                signed = w3.eth.account.sign_transaction(tx, pk)
+                res = w3.eth.send_raw_transaction(signed.rawTransaction)
+                tx_hash = w3.to_hex(res)
+
+            await interaction.channel.send(f"✅ **Funds Released!**\nTX: `{tx_hash}`")
+
+            log_channel = bot.get_channel(LOG_CHANNEL_ID)
+            if log_channel:
+                log_embed = discord.Embed(title="✅ Trade Completed", color=discord.Color.green())
+                log_embed.add_field(name="Buyer", value=self.buyer.mention, inline=True)
+                log_embed.add_field(name="Seller", value=self.seller.mention, inline=True)
+                log_embed.add_field(name="Crypto Type", value=f"**{self.currency}**", inline=True)
+                log_embed.add_field(name="Amount", value=f"`{self.crypto_amount:.8f}`", inline=True)
+                log_embed.add_field(name="Payout Address", value=f"`{self.payout_address}`", inline=False)
+                log_embed.add_field(name="Transaction", value=f"[View on Explorer](https://blockchair.com/search?q={tx_hash})", inline=False)
+                await log_channel.send(embed=log_embed)
+
+        except Exception as e:
+            await interaction.channel.send(f"❌ Payout Failed: {e}")
+
+class FeePayerView(discord.ui.View):
+    def __init__(self, buyer, seller, price, currency):
+        super().__init__(timeout=None)
+        self.buyer, self.seller, self.price, self.currency = buyer, seller, price, currency
+
+    async def finalize(self, interaction, payer):
+        fee = calculate_fee(self.price)
+        if payer == "Buyer": total_usd = self.price + fee
+        elif payer == "Split": total_usd = self.price + (fee / 2)
+        else: total_usd = self.price
+
+        coin_price = await CryptoManager.get_price(self.currency)
+        if coin_price == 0: return await interaction.response.send_message("⚠️ Error fetching coin price.", ephemeral=True)
+
+        crypto_amount = total_usd / coin_price
+        start_bal = await CryptoManager.get_total_received(self.currency, WALLETS[self.currency])
+
+        embed = discord.Embed(title=f"💳 {self.currency} Escrow Deposit", description=(f"⚠️ **Instructions for {self.buyer.mention}:**\nTo secure this trade, you must send the exact amount listed below.\n\n**Funds are held safely by the bot until you release them.**"), color=0x5865F2)
+        embed.add_field(name="💵 Amount to Send", value=f"**{crypto_amount:.8f} {self.currency}**", inline=True)
+        embed.add_field(name="💰 USD Value", value=f"${total_usd:.2f}", inline=True)
+        embed.add_field(name="📩 Destination Address", value=f"`{WALLETS[self.currency]}`", inline=False)
+
+        await interaction.response.edit_message(content=None, embed=embed, view=TicketControls(self.buyer, self.seller, start_bal, self.currency, crypto_amount))
+
+    @discord.ui.button(label="Buyer Pays", style=discord.ButtonStyle.success)
+    async def b_pay(self, i, b): await self.finalize(i, "Buyer")
+    @discord.ui.button(label="Split", style=discord.ButtonStyle.secondary)
+    async def s_pay(self, i, b): await self.finalize(i, "Split")
+    @discord.ui.button(label="Seller Pays", style=discord.ButtonStyle.danger)
+    async def sl_pay(self, i, b): await self.finalize(i, "Seller")
+
+class CurrencySelect(discord.ui.Select):
+    def __init__(self, buyer, seller, price):
+        self.buyer, self.seller, self.price = buyer, seller, price
+        options = [
+            discord.SelectOption(label="Bitcoin (BTC)", value="BTC", emoji="🟠"),
+            discord.SelectOption(label="Litecoin (LTC)", value="LTC", emoji="⚪"),
+            discord.SelectOption(label="Ethereum (ETH)", value="ETH", emoji="🔵")
+        ]
+        super().__init__(placeholder="Choose payment currency...", options=options)
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(content="Who pays fees?", view=FeePayerView(self.buyer, self.seller, self.price, self.values[0]))
+
+class TicketStarterView(discord.ui.View):
+    def __init__(self, buyer, seller):
+        super().__init__(timeout=None)
+        self.buyer, self.seller = buyer, seller
+
+    @discord.ui.button(label="💰 Set USD Amount", style=discord.ButtonStyle.primary)
+    async def set_price(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.buyer.id: return await interaction.response.send_message("Buyer only.", ephemeral=True)
+        await interaction.response.send_modal(PriceModal(self.buyer, self.seller))
+
+    @discord.ui.button(label="🔒 Close Ticket", style=discord.ButtonStyle.danger)
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # Allow Buyer, Seller, or Admin to close
+        if interaction.user.id in [self.buyer.id, self.seller.id] or interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("🔒 **Closing ticket...**")
+            await asyncio.sleep(3)
+            await interaction.channel.delete()
+        else:
+            await interaction.response.send_message("You don't have permission to close this.", ephemeral=True)
+
+class SellerSelect(discord.ui.UserSelect):
+    async def callback(self, interaction: discord.Interaction):
+        seller, buyer = self.values[0], interaction.user
+        overwrites = {interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False), buyer: discord.PermissionOverwrite(view_channel=True), seller: discord.PermissionOverwrite(view_channel=True)}
+        channel = await interaction.guild.create_text_channel(name=f"trade-{buyer.name}", overwrites=overwrites)
+
+        starter_embed = discord.Embed(
+            title="🤝 New Trade Initialized",
+            description=f"Welcome {buyer.mention} (Buyer) and {seller.mention} (Seller).\n\nPlease click the button below to set the trade amount.",
+            color=0x2b2d31
+        )
+        await channel.send(embed=starter_embed, view=TicketStarterView(buyer, seller))
+        await interaction.response.send_message(f"Created {channel.mention}", ephemeral=True)
+
+class Launcher(discord.ui.View):
+    def __init__(self): super().__init__(timeout=None)
+    @discord.ui.button(label="📩 Open Trade", style=discord.ButtonStyle.blurple, custom_id="launch")
+    async def open(self, interaction, b):
+        await interaction.response.send_message("Select Seller:", view=discord.ui.View().add_item(SellerSelect()), ephemeral=True)
+
+@bot.event
+async def on_ready():
+    bot.add_view(Launcher())
+    print(f"Logged in as {bot.user}")
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def setup(ctx):
+    fee_embed = discord.Embed(
+        title="🤝 Middleman Service", 
+        description="Secure your trades with our automated escrow system.", 
+        color=0x5865F2
+    )
+    fee_embed.add_field(
+        name="📊 Service Fees", 
+        value=(
+            "• **Deals $250+:** $1.50 fee\n"
+            "• **Deals under $250:** $0.50 fee\n"
+            "• **Deals under $50:** **FREE**"
+        ), 
+        inline=False
+    )
+    fee_embed.set_footer(text="Click the button below to start a trade.")
+
+    await ctx.send(embed=fee_embed, view=Launcher())
+
+bot.run(TOKEN)
